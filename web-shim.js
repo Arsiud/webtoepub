@@ -1,0 +1,185 @@
+// web-shim.js: lets WebToEpub's extension code run as an ordinary web page (GitHub Pages).
+// Loaded before WebToEpub's own scripts. It stands in for the chrome.* extension APIs:
+//   i18n -> English messages (web-messages.js), storage.local -> IndexedDB, downloads -> a normal file download,
+//   tabs.create -> new browser tab. Other sites' pages are fetched through the relay Worker (worker/),
+//   because browsers don't let a web page read another site's pages directly (CORS).
+"use strict";
+
+const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(location.search).get("relay"))
+    || (location.hostname === "localhost" ? "http://localhost:8787/" : "https://webtoepub-fetch.yszcb4vfmh.workers.dev/");
+
+(function () {
+    const messages = window.WEB_MESSAGES || {};
+
+    function getMessage(key, subs) {
+        let name = String(key).replace(/^__MSG_/, "").replace(/__$/, "");
+        // messages.json keys look like "__MSG_label_Title__"
+        let full = "__MSG_" + name + "__";
+        let entry = messages[full] ?? messages[name]
+            ?? messages[Object.keys(messages).find(k => k.toLowerCase() === full.toLowerCase())];
+        if (!entry) return "";
+        let text = entry.message;
+        if (entry.placeholders) {
+            for (let [ph, def] of Object.entries(entry.placeholders)) {
+                text = text.replace(new RegExp("\\$" + ph + "\\$", "gi"), def.content);
+            }
+        }
+        if (subs != null) {
+            if (!Array.isArray(subs)) subs = [subs];
+            text = text.replace(/\$(\d)/g, (m, n) => subs[n - 1] ?? "");
+        }
+        return text.replace(/\$\$/g, "$");
+    }
+
+    // ---- storage.local on IndexedDB (the Library keeps whole EPUBs here) ----
+    let dbPromise = null;
+    function db() {
+        dbPromise ??= new Promise((resolve, reject) => {
+            let req = indexedDB.open("webtoepub", 1);
+            req.onupgradeneeded = () => req.result.createObjectStore("kv");
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        return dbPromise;
+    }
+    async function tx(mode, work) {
+        let d = await db();
+        return new Promise((resolve, reject) => {
+            let t = d.transaction("kv", mode);
+            let store = t.objectStore("kv");
+            let result = work(store);
+            t.oncomplete = () => resolve(result?.value ?? result);
+            t.onerror = () => reject(t.error);
+        });
+    }
+    function keysOf(arg) {
+        if (arg == null) return null;
+        if (typeof arg === "string") return [arg];
+        if (Array.isArray(arg)) return arg;
+        return Object.keys(arg);
+    }
+    async function storageGet(arg) {
+        let wanted = keysOf(arg);
+        let out = {};
+        await tx("readonly", store => {
+            let req = store.openCursor();
+            req.onsuccess = () => {
+                let c = req.result;
+                if (!c) return;
+                if (wanted == null || wanted.includes(c.key)) out[c.key] = c.value;
+                c.continue();
+            };
+        });
+        if (arg && typeof arg === "object" && !Array.isArray(arg)) {
+            for (let [k, v] of Object.entries(arg)) if (!(k in out)) out[k] = v;
+        }
+        return out;
+    }
+    const withCallback = fn => (...args) => {
+        let cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
+        let p = fn(...args);
+        if (cb) p.then(cb, e => { console.error(e); });
+        return p;
+    };
+    const storageLocal = {
+        get: withCallback(storageGet),
+        set: withCallback(items => tx("readwrite", store => { for (let [k, v] of Object.entries(items)) store.put(v, k); })),
+        remove: withCallback(arg => tx("readwrite", store => { for (let k of keysOf(arg)) store.delete(k); })),
+        clear: withCallback(() => tx("readwrite", store => { store.clear(); })),
+        getBytesInUse: withCallback(async () => {
+            let all = await storageGet(null);
+            let n = 0;
+            for (let [k, v] of Object.entries(all)) n += k.length + (typeof v === "string" ? v.length : JSON.stringify(v ?? "").length);
+            return n;
+        }),
+    };
+
+    let downloadId = 0;
+    const listeners = () => {
+        let set = new Set();
+        return { addListener: f => set.add(f), removeListener: f => set.delete(f), hasListener: f => set.has(f), fire: (...a) => set.forEach(f => f(...a)) };
+    };
+    const downloadsChanged = listeners();
+
+    window.chrome = {
+        runtime: {
+            getURL: path => new URL(path || "", location.href.replace(/[?#].*$/, "").replace(/[^/]*$/, "")).href,
+            getManifest: () => ({ version: window.WEB_VERSION || "web" }),
+            onMessage: listeners(),
+            lastError: undefined,
+            sendMessage() {},
+        },
+        i18n: { getMessage, getUILanguage: () => "en" },
+        storage: { local: storageLocal },
+        downloads: {
+            onChanged: downloadsChanged,
+            download(options, cb) {
+                webSaveFile(options.url, (options.filename || "book.epub").split("/").pop());
+                let id = ++downloadId;
+                setTimeout(() => {
+                    cb?.(id);
+                    downloadsChanged.fire({ id, state: { current: "complete" } });   // lets Download.js finish up
+                }, 0);
+                return Promise.resolve(id);
+            },
+        },
+        tabs: {
+            create(opts, cb) { window.open(opts.url, "_blank", "noopener"); cb?.({ id: -1 }); },
+            query(q, cb) { cb?.([]); return Promise.resolve([]); },
+            remove(id, cb) { cb?.(); },
+            get(id, cb) { cb?.(undefined); },
+            update() { return Promise.reject(new Error("Not available in the web version")); },
+            onUpdated: listeners(),
+        },
+        scripting: { executeScript() { return Promise.reject(new Error("Not available in the web version")); } },
+        cookies: { getAll: async () => [], set: async () => {} },
+        declarativeNetRequest: { getSessionRules: async () => [], updateSessionRules: async () => {} },
+    };
+
+    // Save a finished EPUB. Blob URLs from WebToEpub are revoked ~10 s later, so download straight away.
+    function webSaveFile(url, filename) {
+        let a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.rel = "noopener";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    }
+
+    // ---- fetch other sites through the relay ----
+    const realFetch = window.fetch.bind(window);
+    window.webRealFetch = realFetch;
+    window.fetch = async function (input, init = {}) {
+        let req = input instanceof Request ? input : null;
+        let url = new URL(req ? req.url : String(input), location.href);
+        if (!/^https?:$/.test(url.protocol) || url.origin === location.origin || url.href.startsWith(WEB_RELAY)) {
+            return realFetch(input, init);
+        }
+        let method = (init.method || req?.method || "GET").toUpperCase();
+        let headers = new Headers(init.headers || req?.headers || {});
+        let fwd = {};
+        headers.forEach((v, k) => { fwd[k] = v; });
+        let body = init.body ?? (req && method !== "GET" && method !== "HEAD" ? await req.arrayBuffer() : undefined);
+        let relayHeaders = { "X-Fwd-Headers": JSON.stringify(fwd) };
+        if (headers.get("content-type")) relayHeaders["Content-Type"] = headers.get("content-type");
+        let res = await realFetch(WEB_RELAY + "?url=" + encodeURIComponent(url.href), {
+            method: method === "GET" || method === "HEAD" ? "GET" : "POST",
+            headers: relayHeaders,
+            body: method === "GET" || method === "HEAD" ? undefined : body,
+            credentials: "omit",
+            signal: init.signal,
+        });
+        let status = Number(res.headers.get("X-Status") || res.status);
+        let hs = new Headers();
+        hs.set("content-type", res.headers.get("content-type") || "application/octet-stream");
+        let nullBody = [101, 204, 205, 304].includes(status);
+        let out = new Response(nullBody ? null : await res.arrayBuffer(), {
+            status: status >= 200 && status <= 599 ? status : 502,
+            statusText: res.statusText,
+            headers: hs,
+        });
+        Object.defineProperty(out, "url", { value: res.headers.get("X-Final-Url") || url.href });
+        return out;
+    };
+})();
