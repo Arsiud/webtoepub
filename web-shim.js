@@ -141,16 +141,33 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
     // its blob URL (~10 s), try an automatic download where that works (computers, Android), and always
     // show a "Save EPUB" bar whose buttons the user taps (download, or the share sheet: Files / Books).
     const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    // Remember the Blob behind each blob: URL, so saving a big book doesn't copy it (63 MB books exist).
+    const blobsByUrl = new Map();
+    const realCreateObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = obj => {
+        let u = realCreateObjectURL(obj);
+        if (obj instanceof Blob && obj.type === "application/epub+zip") {
+            blobsByUrl.clear();   // only the latest book matters
+            blobsByUrl.set(u, obj);
+        }
+        return u;
+    };
     async function webSaveFile(url, filename) {
-        let blob = await (await realFetch(url)).blob();
+        let blob = blobsByUrl.get(url) ?? await (await realFetch(url)).blob();
         let file = new File([blob], filename, { type: "application/epub+zip" });
         if (!isIOS) downloadFile(file);
         showSaveBar(file);
         lastEpub = file;
         updateDownloadRow();
-        // stored as bytes: Safari can refuse to store Blobs in IndexedDB (e.g. private browsing)
-        let bytes = await blob.arrayBuffer();
-        tx("readwrite", store => { store.put({ name: file.name, bytes }, "webLastEpub"); }).catch(e => console.warn("couldn't keep the EPUB", e));
+        // Keep it for the Download EPUB button. Store the Blob itself (no copy); Safari refuses Blobs in some
+        // modes (e.g. private browsing), so then fall back to bytes, but only for books small enough to copy.
+        tx("readwrite", store => { store.put({ name: file.name, blob }, "webLastEpub"); })
+            .catch(async () => {
+                if (blob.size > 25e6) return;
+                let bytes = await blob.arrayBuffer();
+                await tx("readwrite", store => { store.put({ name: file.name, bytes }, "webLastEpub"); });
+            })
+            .catch(e => console.warn("couldn't keep the EPUB", e));
     }
 
     // Permanent "Download EPUB" / "Send to Books / Files" buttons under Pack EPUB, for the last packed book
@@ -188,7 +205,8 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
         after.after(row);
         try {
             let saved = (await storageGet("webLastEpub")).webLastEpub;
-            if (saved?.bytes && !lastEpub) lastEpub = new File([saved.bytes], saved.name, { type: "application/epub+zip" });
+            let data = saved?.blob ?? saved?.bytes;
+            if (data && !lastEpub) lastEpub = new File([data], saved.name, { type: "application/epub+zip" });
         } catch {}
         updateDownloadRow();
     });
@@ -230,6 +248,13 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
     }
 
     // ---- fetch other sites through the relay ----
+    // Give up on any page or picture after 60 s (e.g. a slow image host), so packing can never hang;
+    // WebToEpub then skips that picture or offers Retry.
+    function withTimeout(signal) {
+        if (!AbortSignal.timeout) return signal;
+        let t = AbortSignal.timeout(60000);
+        return signal && AbortSignal.any ? AbortSignal.any([signal, t]) : (signal ?? t);
+    }
     const realFetch = window.fetch.bind(window);
     window.webRealFetch = realFetch;
     window.fetch = async function (input, init = {}) {
@@ -250,7 +275,7 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
             headers: relayHeaders,
             body: method === "GET" || method === "HEAD" ? undefined : body,
             credentials: "omit",
-            signal: init.signal,
+            signal: withTimeout(init.signal),
         });
         let status = Number(res.headers.get("X-Status") || res.status);
         let hs = new Headers();

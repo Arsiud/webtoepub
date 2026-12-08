@@ -208,7 +208,7 @@ class ImageInfo extends EpubItem { // eslint-disable-line no-unused-vars
 
     packInEpub(zipWriter) {
         zipWriter.add(this.getZipHref(),
-            new zip.BlobReader(new Blob([this.arraybuffer])));
+            new zip.BlobReader(new Blob([this.arraybuffer])), { compressionMethod: 0 }); // web: store as-is
     }
 
     findImageSuffix(wrappingUrl) {
@@ -329,6 +329,6 @@ class FontInfo extends ImageInfo {
 
     packInEpub(zipWriter) {
         zipWriter.add("OEBPS/Fonts/"+this.fontName,
-            new zip.BlobReader(new Blob([this.arraybuffer])));
+            new zip.BlobReader(new Blob([this.arraybuffer])), { compressionMethod: 0 }); // web: store as-is
     }
 }

@@ -33,7 +33,8 @@ if ("serviceWorker" in navigator && location.hostname !== "localhost") {
     function progressText() {
         let p = document.getElementById("fetchProgress");
         let done = Math.max(0, Math.round(p.value) - 1), total = Math.max(0, Math.round(p.max) - 1);
-        let head = total > 0 ? `Packing… chapter ${Math.min(done, total)} of ${total}.` : "Packing…";
+        let head = total > 0 && done >= total ? `All ${total} chapters downloaded. Putting the book together (can take a few minutes for big books)…`
+            : total > 0 ? `Packing… chapter ${done} of ${total}.` : "Packing…";
         return head + (awake() ? " Your screen will stay on; keep this page open." : " Keep this page open and don't let the screen lock.");
     }
     function startVideo() {
