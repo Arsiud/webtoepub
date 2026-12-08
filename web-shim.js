@@ -136,15 +136,52 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
         declarativeNetRequest: { getSessionRules: async () => [], updateSessionRules: async () => {} },
     };
 
-    // Save a finished EPUB. Blob URLs from WebToEpub are revoked ~10 s later, so download straight away.
-    function webSaveFile(url, filename) {
+    // Save a finished EPUB. Packing can take minutes, and iPhone Safari (especially the home-screen app)
+    // ignores a download that doesn't come straight from a tap. So: copy the file before WebToEpub revokes
+    // its blob URL (~10 s), try an automatic download where that works (computers, Android), and always
+    // show a "Save EPUB" bar whose buttons the user taps (download, or the share sheet: Files / Books).
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    async function webSaveFile(url, filename) {
+        let blob = await (await realFetch(url)).blob();
+        let file = new File([blob], filename, { type: "application/epub+zip" });
+        if (!isIOS) downloadFile(file);
+        showSaveBar(file);
+    }
+    function downloadFile(file) {
+        let href = URL.createObjectURL(file);
         let a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
+        a.href = href;
+        a.download = file.name;
         a.rel = "noopener";
         document.body.appendChild(a);
         a.click();
         a.remove();
+        setTimeout(() => URL.revokeObjectURL(href), 60000);
+    }
+    function showSaveBar(file) {
+        document.getElementById("webSaveBar")?.remove();
+        let bar = document.createElement("div");
+        bar.id = "webSaveBar";
+        let name = document.createElement("span");
+        name.textContent = "Ready: " + file.name + " (" + Math.max(1, Math.round(file.size / 1024)) + " KB)";
+        let save = document.createElement("button");
+        save.id = "webSaveButton";
+        save.textContent = "Save EPUB";
+        save.onclick = () => downloadFile(file);
+        bar.append(name, save);
+        if (navigator.canShare?.({ files: [file] })) {
+            let share = document.createElement("button");
+            share.id = "webShareButton";
+            share.textContent = isIOS ? "Share / Open in Books" : "Share…";
+            share.onclick = () => navigator.share({ files: [file], title: file.name }).catch(() => {});
+            bar.append(share);
+        }
+        let close = document.createElement("button");
+        close.textContent = "✕";
+        close.setAttribute("aria-label", "Close");
+        close.onclick = () => bar.remove();
+        bar.append(close);
+        document.body.appendChild(bar);
     }
 
     // ---- fetch other sites through the relay ----
