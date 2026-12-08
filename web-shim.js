@@ -247,6 +247,41 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
         document.body.appendChild(bar);
     }
 
+    // ---- debug mode: ?debug=1 turns it on (remembered), ?debug=0 off. Sends progress and errors to the relay's log. ----
+    let dbg = new URLSearchParams(location.search).get("debug");
+    try { if (dbg === "1") localStorage.webDebug = "1"; if (dbg === "0") localStorage.removeItem("webDebug"); } catch {}
+    let debugOn = false;
+    try { debugOn = localStorage.webDebug === "1"; } catch {}
+    const debugId = Math.random().toString(36).slice(2, 6);
+    const debugStart = Date.now();
+    function webLog(kind, data) {
+        if (!debugOn) return;
+        let msg = JSON.stringify({ id: debugId, s: Math.round((Date.now() - debugStart) / 1000), kind, ...data });
+        try {
+            if (kind === "pagehide" && navigator.sendBeacon) { navigator.sendBeacon(WEB_RELAY + "log", msg); return; }
+            (window.webRealFetch || fetch)(WEB_RELAY + "log", { method: "POST", body: msg, keepalive: true, credentials: "omit" }).catch(() => {});
+        } catch {}
+    }
+    window.webLog = webLog;
+    if (debugOn) {
+        webLog("start", { ua: navigator.userAgent, url: location.href, build: document.getElementById?.("webBuild")?.textContent });
+        addEventListener("error", e => webLog("error", { msg: String(e.message), src: e.filename, line: e.lineno, stack: e.error?.stack?.slice(0, 1500) }));
+        addEventListener("unhandledrejection", e => webLog("rejection", { msg: String(e.reason?.message ?? e.reason), stack: e.reason?.stack?.slice(0, 1500) }));
+        let ce = console.error.bind(console);
+        console.error = (...a) => { webLog("console.error", { msg: a.map(x => x?.stack || x?.message || String(x)).join(" ").slice(0, 1500) }); ce(...a); };
+        document.addEventListener("visibilitychange", () => webLog("visibility", { state: document.visibilityState }));
+        addEventListener("pagehide", e => webLog("pagehide", { persisted: e.persisted }));
+        addEventListener("pageshow", e => webLog("pageshow", { persisted: e.persisted }));
+        setInterval(() => {
+            let rows = [...document.querySelectorAll("#chapterUrlsTable tr")];
+            let imgs = {};
+            rows.forEach(r => { let i = r.querySelector("img"); let k = i ? (i.getAttribute("src") || "").split("/").pop() : "none"; imgs[k] = (imgs[k] || 0) + 1; });
+            let bar = document.querySelector("progress");
+            webLog("tick", { vis: document.visibilityState, rows: rows.length, states: imgs,
+                progress: bar ? bar.value + "/" + bar.max : null, mem: performance.memory?.usedJSHeapSize });
+        }, 15000);
+    }
+
     // ---- fetch other sites through the relay ----
     // Give up on any page or picture after 60 s (e.g. a slow image host), so packing can never hang;
     // WebToEpub then skips that picture or offers Retry.
@@ -270,18 +305,29 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
         let body = init.body ?? (req && method !== "GET" && method !== "HEAD" ? await req.arrayBuffer() : undefined);
         let relayHeaders = { "X-Fwd-Headers": JSON.stringify(fwd) };
         if (headers.get("content-type")) relayHeaders["Content-Type"] = headers.get("content-type");
-        let res = await realFetch(WEB_RELAY + "?url=" + encodeURIComponent(url.href), {
+        let t0 = Date.now();
+        let res;
+        try {
+        res = await realFetch(WEB_RELAY + "?url=" + encodeURIComponent(url.href), {
             method: method === "GET" || method === "HEAD" ? "GET" : "POST",
             headers: relayHeaders,
             body: method === "GET" || method === "HEAD" ? undefined : body,
             credentials: "omit",
             signal: withTimeout(init.signal),
         });
+        } catch (e) {
+            webLog("fetch-fail", { url: url.href, ms: Date.now() - t0, err: String(e?.name + ": " + e?.message) });
+            throw e;
+        }
         let status = Number(res.headers.get("X-Status") || res.status);
         let hs = new Headers();
         hs.set("content-type", res.headers.get("content-type") || "application/octet-stream");
         let nullBody = [101, 204, 205, 304].includes(status);
-        let out = new Response(nullBody ? null : await res.arrayBuffer(), {
+        let buf;
+        try { buf = nullBody ? null : await res.arrayBuffer(); }
+        catch (e) { webLog("body-fail", { url: url.href, ms: Date.now() - t0, err: String(e?.name + ": " + e?.message) }); throw e; }
+        webLog("fetch", { url: url.href.slice(0, 120), st: status, ms: Date.now() - t0, kb: buf ? Math.round(buf.byteLength / 1024) : 0 });
+        let out = new Response(buf, {
             status: status >= 200 && status <= 599 ? status : 502,
             statusText: res.statusText,
             headers: hs,
