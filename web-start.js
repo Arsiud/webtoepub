@@ -89,3 +89,37 @@ if ("serviceWorker" in navigator && location.hostname !== "localhost") {
         document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && bar) { start(); video?.play().catch(() => {}); } });
     });
 })();
+
+// Debug mode (?debug=1, see web-shim.js): log each step of putting the book together, with timings.
+(function () {
+    if (!window.webLog || typeof EpubPacker === "undefined") return;
+    let t = () => performance.now() | 0;
+    let assemble = EpubPacker.prototype.assemble;
+    EpubPacker.prototype.assemble = function (supplier) {
+        let t0 = t();
+        webLog("pack-start", { items: supplier?.epubItems?.length });
+        for (let name of ["buildContentOpf", "buildTableOfContents", "buildNavigationDocument", "packContentFiles"]) {
+            let f = this[name];
+            if (typeof f !== "function") continue;
+            this[name] = (...a) => {
+                let s0 = t();
+                try { return f.apply(this, a); }
+                catch (e) { webLog("pack-step-error", { step: name, msg: String(e?.message ?? e), stack: e?.stack?.slice(0, 1500) }); throw e; }
+                finally { webLog("pack-step", { step: name, ms: t() - s0 }); }
+            };
+        }
+        let r;
+        try { r = assemble.call(this, supplier); }
+        catch (e) { webLog("pack-error", { msg: String(e?.message ?? e), stack: e?.stack?.slice(0, 1500) }); throw e; }
+        webLog("pack-zipping", { ms: t() - t0 });
+        Promise.resolve(r).then(
+            b => webLog("pack-done", { ms: t() - t0, kb: Math.round((b?.size ?? 0) / 1024) }),
+            e => webLog("pack-error", { msg: String(e?.message ?? e), stack: e?.stack?.slice(0, 1500) }));
+        return r;
+    };
+    let save = Download.save;
+    Download.save = function (blob, name, ...rest) {
+        webLog("save", { name, kb: Math.round((blob?.size ?? 0) / 1024) });
+        return save.call(this, blob, name, ...rest);
+    };
+})();
