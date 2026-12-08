@@ -146,7 +146,52 @@ const WEB_RELAY = (location.hostname === "localhost" && new URLSearchParams(loca
         let file = new File([blob], filename, { type: "application/epub+zip" });
         if (!isIOS) downloadFile(file);
         showSaveBar(file);
+        lastEpub = file;
+        updateDownloadRow();
+        // stored as bytes: Safari can refuse to store Blobs in IndexedDB (e.g. private browsing)
+        let bytes = await blob.arrayBuffer();
+        tx("readwrite", store => { store.put({ name: file.name, bytes }, "webLastEpub"); }).catch(e => console.warn("couldn't keep the EPUB", e));
     }
+
+    // Permanent "Download EPUB" / "Send to Books / Files" buttons under Pack EPUB, for the last packed book
+    // (kept in IndexedDB, so they still work after a reload or reopening the app).
+    let lastEpub = null;
+    function updateDownloadRow() {
+        let row = document.getElementById("webDownloadRow");
+        if (!row) return;
+        row.querySelectorAll("button").forEach(b => { b.disabled = !lastEpub; });
+        row.querySelector("span").textContent = lastEpub
+            ? "Last packed: " + lastEpub.name + " (" + Math.max(1, Math.round(lastEpub.size / 1024)) + " KB)"
+            : "Pack a book first; it will be ready to download here.";
+    }
+    window.addEventListener("load", async () => {
+        let after = document.querySelector(".progressSection");
+        if (!after) return;
+        let row = document.createElement("div");
+        row.id = "webDownloadRow";
+        let dl = document.createElement("button");
+        dl.id = "webDownloadButton";
+        dl.textContent = "⬇ Download EPUB";
+        dl.onclick = () => lastEpub && downloadFile(lastEpub);
+        let share = document.createElement("button");
+        share.id = "webSendButton";
+        share.textContent = "Send to Books / Files";
+        share.onclick = () => {
+            if (!lastEpub) return;
+            if (navigator.canShare?.({ files: [lastEpub] })) {
+                navigator.share({ files: [lastEpub], title: lastEpub.name }).catch(() => {});
+            } else {
+                downloadFile(lastEpub);
+            }
+        };
+        row.append(dl, share, document.createElement("span"));
+        after.after(row);
+        try {
+            let saved = (await storageGet("webLastEpub")).webLastEpub;
+            if (saved?.bytes && !lastEpub) lastEpub = new File([saved.bytes], saved.name, { type: "application/epub+zip" });
+        } catch {}
+        updateDownloadRow();
+    });
     function downloadFile(file) {
         let href = URL.createObjectURL(file);
         let a = document.createElement("a");
