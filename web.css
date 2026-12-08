@@ -36,3 +36,6 @@ button { min-height: 32px; }
 #webDownloadRow button { min-height: 44px; padding: 0 16px; font-size: 16px; font-weight: 600; border-radius: 8px; }
 #webDownloadRow span { flex: 1 1 100%; font-size: 14px; overflow-wrap: anywhere; }
 #webBuild { font-size: 12px; opacity: .7; }
+/* checkboxes in the main form (e.g. Remove Author Notes) collapsed to a dot on iPhone: give them a real size */
+#inputSection input[type=checkbox] { width: 24px; height: 24px; min-width: 24px; margin: 4px 10px 4px 0; vertical-align: middle; }
+#inputSection tr:has(> td > input[type=checkbox]) { cursor: pointer; padding: 4px 0; }

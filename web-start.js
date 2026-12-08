@@ -17,6 +17,15 @@ window.webStart = function () {
         button.click();
     }
     input.addEventListener("keydown", e => { if (e.key === "Enter") button.click(); });
+    // tapping the words next to a checkbox (e.g. "Remove Author Notes") ticks it, like a normal label
+    document.querySelectorAll("#inputSection tr").forEach(tr => {
+        let box = tr.querySelector(":scope > td > input[type=checkbox]");
+        if (!box) return;
+        tr.addEventListener("click", e => {
+            if (e.target === box) return;
+            box.click();
+        });
+    });
 };
 
 if ("serviceWorker" in navigator && location.hostname !== "localhost") {
